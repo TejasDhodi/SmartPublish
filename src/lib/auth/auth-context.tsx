@@ -26,6 +26,8 @@ interface AuthUser {
 interface AuthContextType {
     user: AuthUser | null
     isLoading: boolean
+    onboarding: boolean | null
+    setOnboarding: (value: boolean) => void
     signOut: () => void
     getIdToken: () => Promise<string | null>
 }
@@ -55,6 +57,7 @@ function deriveRole(groups: string[]): UserRole {
 export default function AuthProvider({ children }: { children: React.ReactNode }) {
     const [user, setUser] = useState<AuthUser | null>(null)
     const [isLoading, setIsLoading] = useState(true)
+    const [onboarding, setOnboarding] = useState<boolean | null>(null)
 
     useEffect(() => {
         checkUser()
@@ -66,6 +69,7 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
                     break
                 case "signedOut":
                     setUser(null)
+                    setOnboarding(null)
                     break
             }
         })
@@ -80,12 +84,10 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
             const idToken = session.tokens?.idToken
 
             if (!idToken) {
-                // Session exists but no token — redirect to Managed Login
                 await signInWithRedirect()
                 return
             }
 
-            // Extract user info from the JWT payload
             const payload = idToken.payload
             const email =
                 (payload.email as string) ||
@@ -96,14 +98,25 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
             const role = deriveRole(groups)
 
             setUser({ email, userId, groups, role })
+
+            // Fetch onboarding status from DynamoDB via API route
+            const res = await fetch(`/api/user/status?userId=${userId}`)
+            if (res.ok) {
+                const data = await res.json()
+                setOnboarding(data.onboarding === true)
+            } else {
+                // Treat a failed status check as not-onboarded to be safe
+                setOnboarding(false)
+            }
+
             setIsLoading(false)
         } catch {
-            // Not authenticated — redirect to Cognito Managed Login
             try {
                 await signInWithRedirect()
             } catch (redirectError) {
                 console.error("Sign in redirect failed:", redirectError)
                 setUser(null)
+                setOnboarding(null)
                 setIsLoading(false)
             }
         }
@@ -111,16 +124,11 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
 
     async function handleSignOut() {
         try {
-            // global: true revokes the refresh token on the Cognito server side
-            // (signs out from all devices, not just this browser session)
-            // After this, the Hub "signedOut" event fires → setUser(null)
-            // → isLoading/!user gate triggers → checkUser() → signInWithRedirect()
-            // which sends the user back to the Managed Login page automatically
             await signOut({ global: true })
         } catch (error) {
             console.error("Error signing out:", error)
-            // Force local cleanup even if the server call fails
             setUser(null)
+            setOnboarding(null)
         }
     }
 
@@ -133,16 +141,22 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
         }
     }
 
-    // Show a loading/authenticating screen while resolving auth state
-    // This also acts as the gate — unauthenticated users never see the app
-    if (isLoading || !user) {
-        return (
-            <LoadingSpinner />
-        )
+    // Hold the gate open until auth AND onboarding status are both resolved
+    if (isLoading || !user || onboarding === null) {
+        return <LoadingSpinner />
     }
 
     return (
-        <AuthContext.Provider value={{ user, isLoading, signOut: handleSignOut, getIdToken }}>
+        <AuthContext.Provider
+            value={{
+                user,
+                isLoading,
+                onboarding,
+                setOnboarding,
+                signOut: handleSignOut,
+                getIdToken,
+            }}
+        >
             {children}
         </AuthContext.Provider>
     )
